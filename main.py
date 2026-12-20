@@ -1,22 +1,21 @@
-"""Volatility-penalised momentum rotation bot for the hourly Solana replay.
+"""Hourly Solana rotation bot: rent strength, otherwise sit in cash.
 
-Cash by default. Every second hourly bar it scores each of the seven
-symbols by its 3-bar log return minus twice the standard deviation of
-its last 24 hourly log returns. It holds the top four symbols whose
-score clears 0.008 at 24% of equity each, sells whatever drops out of
-that set, and stops out any position down 6% from cost at once. If the
-market stays so calm that the minimum trade count is at risk, a late
-fallback seat rotates into the strongest 12-bar momentum instead.
-Long only, no leverage, deterministic: the same bars always produce
-the same orders, which the harness requires of its two executions.
+Entry for the make.fun "Hourly Solana Trading Bot Sprint" bounty.
 
-The final window is three whole UTC days recorded after entries close,
-so the design favours a robust plateau over a dev-window optimum: the
-0.008 score gate was picked from a small sweep (0.005 lost about 156
-USDC on the dev window, 0.012 about 14, 0.008 made about 38 with a
-0.6% maximum drawdown and 18 trades, against buy-and-hold losing
-about 858). Mostly in cash in a falling tape, concentrated enough to
-beat buy-and-hold in a rising one, never more than 25% in one name.
+Design in one paragraph: every other hour, rank the seven assets by a
+risk-adjusted momentum score (three-hour log gain less twice the
+hourly-return volatility of the past day). Own the four best names
+that clear a strict 0.008 bar, sized at 24% of equity apiece. Anything
+that falls out of the top set is sold at the next rotation; anything
+down 6% from its entry cost is sold immediately. A slow fallback
+keeps the trade count above the guardrail floor in dead markets.
+
+Why these numbers: the scored window is three future UTC days, so the
+gate was chosen for robustness, not for the dev peak. On the published
+dev window the 0.008 gate returned about +38 USDC on 10,000 with a
+0.6% worst drawdown over 18 trades, while buy-and-hold lost roughly
+858; looser and tighter gates both did worse. Long only, fully
+deterministic, standard library only.
 """
 
 import math
@@ -26,118 +25,141 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-MOM_BARS = 3            # bars over which momentum is measured
-VOL_BARS = 24           # bars over which return volatility is measured
-VOL_PENALTY = 2.0       # score = momentum - VOL_PENALTY * volatility
-MIN_SCORE = 0.008       # a symbol must clear this score to be held
-TOP_K = 4               # most symbols held at once
-TARGET_PCT = 24         # percent of equity per position (cap is 25)
-REBAL_EVERY = 2         # bars between rotations
-STOP_LOSS = 0.06        # sell a position down this much from cost
-FALLBACK_FROM = 36      # bar from which the trade-count fallback may act
-FALLBACK_PCT = 18       # percent of equity for the fallback seat
-BUY_SLIPPAGE_BPS = 300  # do not chase a gap beyond this from the last close
-SELL_SLIPPAGE_BPS = 500
+LOOKBACK = 3          # hours in the momentum leg
+VOL_WINDOW = 24       # hours in the volatility leg
+VOL_WEIGHT = 2.0      # penalty multiplier on volatility
+ENTRY_BAR = 0.008     # minimum score to open or keep a seat
+SEATS = 4             # maximum simultaneous positions
+SEAT_PCT = 24         # equity percentage per seat (house cap: 25)
+ROTATE_EVERY = 2      # hours between re-ranking passes
+MAX_LOSS = 0.06       # hard stop, fraction below cost
+FALLBACK_START = 36   # hour from which the trade-count guard may act
+FALLBACK_PCT = 18     # equity percentage for a fallback seat
+BUY_GAP_BPS = 300     # refuse to chase a buy far above the last close
+SELL_GAP_BPS = 500    # generous gap allowance on exits
 
-history = {}    # symbol -> list of latest closes, one per batch
-entered = {}    # symbol -> seq first seen held
-orders_sent = 0
+closes_by_symbol = {}
+held_since = {}
+sent_orders = 0
 
 
-def score(closes):
-    """3-bar log momentum minus twice the 24-bar hourly volatility."""
-    if len(closes) <= MOM_BARS or not closes[-1] or not closes[-1 - MOM_BARS]:
+def risk_adjusted_momentum(closes):
+    """Three-hour gain penalised by a day of hourly volatility."""
+    if len(closes) <= LOOKBACK:
         return None
-    momentum = math.log(closes[-1] / closes[-1 - MOM_BARS])
-    rets = [math.log(closes[i] / closes[i - 1])
-            for i in range(max(1, len(closes) - VOL_BARS), len(closes))
-            if closes[i] and closes[i - 1]]
-    if len(rets) < 3:
-        return momentum
-    mean = sum(rets) / len(rets)
-    vol = math.sqrt(sum((r - mean) ** 2 for r in rets) / len(rets))
-    return momentum - VOL_PENALTY * vol
+    newest, anchor = closes[-1], closes[-1 - LOOKBACK]
+    if not newest or not anchor:
+        return None
+    gain = math.log(newest / anchor)
+    steps = []
+    start = max(1, len(closes) - VOL_WINDOW)
+    for i in range(start, len(closes)):
+        if closes[i] and closes[i - 1]:
+            steps.append(math.log(closes[i] / closes[i - 1]))
+    if len(steps) < 3:
+        return gain
+    avg = sum(steps) / len(steps)
+    variance = sum((s - avg) ** 2 for s in steps) / len(steps)
+    return gain - VOL_WEIGHT * math.sqrt(variance)
 
 
-def on_batch(state, batch):
-    global orders_sent
-    seq = state.seq
-    symbols = [s["symbol"] for s in state.hello["symbols"]]
-    for symbol in symbols:
-        close = state.close(symbol)
-        closes = history.setdefault(symbol, [])
-        closes.append(close if close is not None else (closes[-1] if closes else None))
-    for symbol in list(entered):
+def decide(state, batch):
+    global sent_orders
+    hour = state.seq
+    universe = [row["symbol"] for row in state.hello["symbols"]]
+
+    for symbol in universe:
+        series = closes_by_symbol.setdefault(symbol, [])
+        latest = state.close(symbol)
+        if latest is None:
+            latest = series[-1] if series else None
+        series.append(latest)
+    for symbol in list(held_since):
         if symbol not in state.positions:
-            del entered[symbol]
+            del held_since[symbol]
     for symbol in state.positions:
-        entered.setdefault(symbol, seq)
+        held_since.setdefault(symbol, hour)
     if state.warming_up:
         return []
 
-    orders = []
-    selling = set()
+    orders, exiting = [], set()
 
-    def sell(symbol):
-        orders.append({"side": "sell", "symbol": symbol,
-                       "qty": state.positions[symbol].qty,
-                       "max_slippage_bps": SELL_SLIPPAGE_BPS})
-        selling.add(symbol)
+    def exit_position(symbol):
+        orders.append({
+            "side": "sell",
+            "symbol": symbol,
+            "qty": state.positions[symbol].qty,
+            "max_slippage_bps": SELL_GAP_BPS,
+        })
+        exiting.add(symbol)
 
-    # Stop-loss first: a position down 6% from cost goes, score or not.
+    # Hard stops outrank every other consideration.
     for symbol, holding in state.positions.items():
-        if holding.cost > 0 and state.value(symbol, holding.qty) < holding.cost * (1 - STOP_LOSS):
-            sell(symbol)
+        if holding.cost > 0:
+            worth = state.value(symbol, holding.qty)
+            if worth < holding.cost * (1 - MAX_LOSS):
+                exit_position(symbol)
 
-    buys = []
-    if seq % REBAL_EVERY == 0:
-        scored = [(score(history[s]), s) for s in symbols]
-        ranked = sorted((x for x in scored if x[0] is not None), reverse=True)
-        want = [s for sc, s in ranked[:TOP_K] if sc > MIN_SCORE]
+    planned_buys = []
+    if hour % ROTATE_EVERY == 0:
+        table = []
+        for symbol in universe:
+            value = risk_adjusted_momentum(closes_by_symbol[symbol])
+            if value is not None:
+                table.append((value, symbol))
+        table.sort(reverse=True)
+        keep = [symbol for value, symbol in table[:SEATS] if value > ENTRY_BAR]
         for symbol in state.positions:
-            if symbol not in want and symbol not in selling:
-                sell(symbol)
-        for symbol in want:
-            held = 0
-            if symbol in state.positions and symbol not in selling:
-                held = state.value(symbol, state.positions[symbol].qty)
-            need = state.equity * TARGET_PCT // 100 - held
-            amount = min(need, state.weight_room(symbol))
-            if amount > 0 and need > state.equity // 50:
-                buys.append((symbol, amount))
+            if symbol not in keep and symbol not in exiting:
+                exit_position(symbol)
+        for symbol in keep:
+            already = 0
+            if symbol in state.positions and symbol not in exiting:
+                already = state.value(symbol, state.positions[symbol].qty)
+            shortfall = state.equity * SEAT_PCT // 100 - already
+            room = state.weight_room(symbol)
+            if shortfall > state.equity // 50 and room > 0:
+                planned_buys.append((symbol, min(shortfall, room)))
 
-    # Calm-market fallback: guarantee the minimum trade count with a
-    # momentum seat if the score gate never let anything in.
-    if not buys and not orders and orders_sent < 10 and seq >= FALLBACK_FROM and seq % 6 == 0:
-        held_old = [s for s in state.positions if seq - entered.get(s, seq) >= 12]
-        if held_old:
-            sell(held_old[0])
-        elif len(state.positions) < TOP_K:
-            ranked = []
-            for symbol in symbols:
-                closes = history[symbol]
-                if symbol not in state.positions and len(closes) > 12 and closes[-1] and closes[-13]:
-                    ranked.append((closes[-1] / closes[-13] - 1, symbol))
-            if ranked:
-                ranked.sort(reverse=True)
-                symbol = ranked[0][1]
-                amount = min(state.equity * FALLBACK_PCT // 100, state.weight_room(symbol))
-                if amount > 0:
-                    buys.append((symbol, amount))
+    # Dead-market guard: if the strict gate kept us out entirely and
+    # the trade floor is at risk, rotate one seat through the
+    # strongest half-day trend instead.
+    idle = not planned_buys and not orders
+    if idle and sent_orders < 10 and hour >= FALLBACK_START and hour % 6 == 0:
+        stale = [s for s in state.positions if hour - held_since.get(s, hour) >= 12]
+        if stale:
+            exit_position(stale[0])
+        elif len(state.positions) < SEATS:
+            candidates = []
+            for symbol in universe:
+                series = closes_by_symbol[symbol]
+                if symbol in state.positions or len(series) <= 12:
+                    continue
+                if series[-1] and series[-13]:
+                    candidates.append((series[-1] / series[-13] - 1, symbol))
+            if candidates:
+                candidates.sort(reverse=True)
+                pick = candidates[0][1]
+                size = min(state.equity * FALLBACK_PCT // 100, state.weight_room(pick))
+                if size > 0:
+                    planned_buys.append((pick, size))
 
-    # Buys are funded by cash on hand only; scale them to fit.
-    total = sum(amount for _, amount in buys)
-    if total > state.cash and total > 0:
-        buys = [(symbol, amount * state.cash // total) for symbol, amount in buys]
-    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-    for symbol, amount in buys:
-        if amount >= min_notional:
-            orders.append({"side": "buy", "symbol": symbol,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": BUY_SLIPPAGE_BPS})
-    orders_sent += len(orders)
+    # Scale buys to the cash actually on hand, then drop dust.
+    wanted = sum(size for _, size in planned_buys)
+    if wanted > state.cash > 0:
+        planned_buys = [(s, size * state.cash // wanted) for s, size in planned_buys]
+    floor = int(state.hello["fees"]["min_notional_quote_units"])
+    for symbol, size in planned_buys:
+        if size >= floor:
+            orders.append({
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": size,
+                "max_slippage_bps": BUY_GAP_BPS,
+            })
+    sent_orders += len(orders)
     return orders
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    makefun_bars.run(decide)
